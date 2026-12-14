@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
+import Intents
 import Tauri
 import UserNotifications
 
@@ -28,7 +29,7 @@ enum NotificationError: LocalizedError {
   }
 }
 
-func makeNotificationContent(_ notification: Notification) throws -> UNNotificationContent {
+func makeNotificationContent(_ notification: Notification, pluginConfig: NotificationPluginConfig?) throws -> UNNotificationContent {
   let content = UNMutableNotificationContent()
   content.title = NSString.localizedUserNotificationString(
     forKey: notification.title, arguments: nil)
@@ -38,16 +39,29 @@ func makeNotificationContent(_ notification: Notification) throws -> UNNotificat
       arguments: nil)
   }
 
+  if #available(iOS 15.0, *) {
+    switch pluginConfig?.priority?.lowercased() {
+    case "min", "low": content.interruptionLevel = .passive
+    case nil, "default": content.interruptionLevel = .active
+    case "high", "max": content.interruptionLevel = .timeSensitive
+    default: content.interruptionLevel = .active
+    }
+  }
+
   var userInfo: [String: Any] = [:]
-  
+
   if let extra = notification.extra {
     userInfo["__EXTRA__"] = extra
   }
-  
+
   if let schedule = notification.schedule {
     userInfo["__SCHEDULE__"] = scheduleToDictionary(schedule)
   }
-  
+
+  if let route = notification.route, !route.isEmpty {
+    userInfo["__notification_route__"] = route
+  }
+
   content.userInfo = userInfo
 
   if let actionTypeId = notification.actionTypeId {
@@ -62,15 +76,135 @@ func makeNotificationContent(_ notification: Notification) throws -> UNNotificat
     content.summaryArgument = summaryArgument
   }
 
-  if let sound = notification.sound {
-    content.sound = UNNotificationSound(named: UNNotificationSoundName(sound))
+  if let sound = notification.sound ?? pluginConfig?.sound {
+    content.sound = sound == "default"
+      ? UNNotificationSound.default
+      : UNNotificationSound(named: UNNotificationSoundName(sound))
   }
 
   if let attachments = notification.attachments {
     content.attachments = try makeAttachments(attachments)
   }
 
+  // iOS 15+ Communication Notifications: build an INSendMessageIntent so
+  // the sender's avatar replaces the app icon (matching the NSE /
+  // background-push path). Skipped on iOS < 15 or when any required input
+  // is missing — those cases deliver a plain title/body banner.
+  if #available(iOS 15.0, *),
+     notification.conversationStyle != nil,
+     let route = notification.route, !route.isEmpty,
+     let body = notification.body, !body.isEmpty {
+    let avatarData = notification.largeIconBytes.flatMap(decodeBase64DataURL)
+      ?? notification.largeIconLetterTile?.pngData()
+    let senderHandle = notification.conversationStyle?.senderId?.nilIfEmpty ?? route
+    let conversationTitle = notification.conversationStyle?.conversationTitle?.nilIfEmpty
+    if let updated = communicationNotificationContent(
+      from: content,
+      senderHandle: senderHandle,
+      conversationId: route,
+      displayName: notification.title,
+      body: body,
+      avatarData: avatarData,
+      conversationTitle: conversationTitle,
+      recipientCount: notification.conversationStyle?.recipientCount ?? 0,
+      conversationIconData: notification.conversationStyle?.conversationIconBytes
+        .flatMap(decodeBase64DataURL),
+      donate: notification.conversationStyle?.senderId?.nilIfEmpty != nil
+    ) {
+      return updated
+    }
+  }
+
   return content
+}
+
+/// Decodes a base64 data-URL (e.g. `data:image/png;base64,…`) or a bare
+/// base64 string into raw bytes.
+private func decodeBase64DataURL(_ s: String) -> Data? {
+  let stripped: String
+  if let range = s.range(of: "base64,") {
+    stripped = String(s[range.upperBound...])
+  } else {
+    stripped = s
+  }
+  return Data(base64Encoded: stripped)
+}
+
+private extension String {
+  var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+/// Build an `INSendMessageIntent` for the incoming message and use
+/// `UNMutableNotificationContent.updating(from:)` to produce a
+/// Communication Notification with the avatar in the sender slot.
+/// Mirrors the NSE's intent-construction logic so the in-app foreground
+/// and background-push paths render the same notification.
+@available(iOS 15.0, *)
+private func communicationNotificationContent(
+  from base: UNMutableNotificationContent,
+  senderHandle: String,
+  conversationId: String,
+  displayName: String,
+  body: String,
+  avatarData: Data?,
+  conversationTitle: String?,
+  recipientCount: Int,
+  conversationIconData: Data?,
+  donate: Bool
+) -> UNNotificationContent? {
+  let avatar = avatarData.map { INImage(imageData: $0) }
+  let handle = INPersonHandle(value: senderHandle, type: .unknown)
+  let sender = INPerson(
+    personHandle: handle,
+    nameComponents: nil,
+    displayName: displayName,
+    image: avatar,
+    contactIdentifier: nil,
+    customIdentifier: senderHandle
+  )
+
+  let speakableGroupName: INSpeakableString? = conversationTitle.map {
+    INSpeakableString(spokenPhrase: $0)
+  }
+  let intent = INSendMessageIntent(
+    recipients: nil,
+    outgoingMessageType: .outgoingMessageText,
+    content: body,
+    speakableGroupName: speakableGroupName,
+    conversationIdentifier: conversationId,
+    serviceName: nil,
+    sender: sender,
+    attachments: nil
+  )
+  // iOS ignores `speakableGroupName` unless told there are recipients.
+  if speakableGroupName != nil {
+    let metadata = INSendMessageIntentDonationMetadata()
+    metadata.recipientCount = max(recipientCount, 1)
+    intent.donationMetadata = metadata
+    if let conversationIconData {
+      intent.setImage(INImage(imageData: conversationIconData), forParameterNamed: \.speakableGroupName)
+    }
+  }
+
+  let interaction = INInteraction(intent: intent, response: nil)
+  interaction.direction = .incoming
+  if donate { interaction.donate(completion: nil) }
+
+  // `updating(from:)` returns fresh content derived from the intent and
+  // doesn't always carry the base's sound through; re-pin it on the
+  // result so the notification doesn't fall back to silent.
+  let desiredSound: UNNotificationSound? = base.sound
+  do {
+    let updated = try base.updating(from: intent)
+    if let mutable = updated.mutableCopy() as? UNMutableNotificationContent {
+      mutable.sound = desiredSound
+      return mutable
+    }
+    return updated
+  } catch {
+    Logger.error("updating(from: intent) failed: \(error.localizedDescription)")
+    return nil
+  }
 }
 
 func scheduleToDictionary(_ schedule: NotificationSchedule) -> [String: Any] {

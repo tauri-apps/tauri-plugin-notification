@@ -2,15 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tauri::{
+    ipc::{Channel as TauriChannel, InvokeResponseBody},
     plugin::{PermissionState, PluginApi, PluginHandle},
-    AppHandle, Runtime,
+    AppHandle, Emitter, Listener, Manager, Runtime,
 };
 
-use crate::models::*;
+use tauri_plugin_notification_models::*;
 
 use std::collections::HashMap;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterListenerArgs {
+    pub event: String,
+    pub handler: TauriChannel,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationActionPerformedPayload {
+    pub action_id: String,
+    pub notification: NotificationData,
+}
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "app.tauri.notification";
@@ -20,13 +35,60 @@ tauri::ios_plugin_binding!(init_plugin_notification);
 
 // initializes the Kotlin or Swift plugin classes
 pub fn init<R: Runtime, C: DeserializeOwned>(
-    _app: &AppHandle<R>,
+    app: &AppHandle<R>,
     api: PluginApi<R, C>,
 ) -> crate::Result<Notification<R>> {
     #[cfg(target_os = "android")]
     let handle = api.register_android_plugin(PLUGIN_IDENTIFIER, "NotificationPlugin")?;
     #[cfg(target_os = "ios")]
     let handle = api.register_ios_plugin(init_plugin_notification)?;
+
+    let app_handle = app.clone();
+    handle.run_mobile_plugin::<()>(
+        "registerListener",
+        RegisterListenerArgs {
+            event: String::from("actionPerformed"),
+            handler: TauriChannel::new(move |event| {
+                if let InvokeResponseBody::Json(payload) = event {
+                    let n: NotificationActionPerformedPayload =
+                        serde_json::from_str(payload.as_str())?;
+
+                    if let None = app_handle.try_state::<NotificationActionPerformedPayload>() {
+                        app_handle.manage(n.clone());
+                    }
+
+                    app_handle.emit("notification://action-performed", n)?;
+                };
+                Ok(())
+            }),
+        },
+    )?;
+    #[cfg(feature = "push-notifications-fcm")]
+    {
+        let app_handle = app.clone();
+        handle.run_mobile_plugin::<()>(
+            "registerListener",
+            RegisterListenerArgs {
+                event: String::from("newFcmToken"),
+                handler: TauriChannel::new(move |event| {
+                    let token = match event {
+                        tauri::ipc::InvokeResponseBody::Json(payload) => {
+                            serde_json::from_str::<serde_json::Value>(payload.as_str())?
+                                .get("token")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_owned())
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = token {
+                        app_handle.emit("notification://new-fcm-token", t)?;
+                    }
+                    Ok(())
+                }),
+            },
+        )?;
+    }
+
     Ok(Notification(handle))
 }
 
@@ -50,10 +112,19 @@ impl<R: Runtime> Notification<R> {
     }
 
     pub fn request_permission(&self) -> crate::Result<PermissionState> {
-        self.0
+        let permission_state = self
+            .0
             .run_mobile_plugin::<PermissionResponse>("requestPermissions", ())
             .map(|r| r.permission_state)
-            .map_err(Into::into)
+            .map_err(|e| crate::Error::PluginInvoke(e))?;
+        #[cfg(feature = "push-notifications-fcm")]
+        {
+            if let PermissionState::Granted = permission_state {
+                self.register_for_push_notifications()?;
+            }
+        }
+
+        Ok(permission_state)
     }
 
     pub fn permission_state(&self) -> crate::Result<PermissionState> {
@@ -140,6 +211,50 @@ impl<R: Runtime> Notification<R> {
         self.0
             .run_mobile_plugin("listChannels", ())
             .map_err(Into::into)
+    }
+
+    #[cfg(feature = "push-notifications-fcm")]
+    pub fn fcm_project_id(&self) -> crate::Result<String> {
+        let fcm_project_id_value = self
+            .0
+            .run_mobile_plugin::<serde_json::Value>("fcmProjectId", ())?;
+
+        match fcm_project_id_value.get("fcmProjectId") {
+            None => Err(crate::Error::GetFcmProjectIdError(String::from(
+                "Error getting the FCM project_id",
+            ))),
+            Some(v) => match v {
+                serde_json::Value::String(t) => Ok(t.clone()),
+                _ => Err(crate::Error::GetFcmProjectIdError(String::from(
+                    "Error getting the FCM project_id",
+                ))),
+            },
+        }
+    }
+
+    #[cfg(feature = "push-notifications-fcm")]
+    pub fn register_for_push_notifications(&self) -> crate::Result<String> {
+        let token_value = self
+            .0
+            .run_mobile_plugin::<serde_json::Value>("registerForPushNotifications", ())?;
+
+        match token_value.get("token") {
+            None => Err(crate::Error::RegisterWithFcmError(String::from(
+                "Error registering with FCM",
+            ))),
+            Some(v) => match v {
+                serde_json::Value::String(t) => Ok(t.clone()),
+                _ => Err(crate::Error::RegisterWithFcmError(String::from(
+                    "Error registering with FCM",
+                ))),
+            },
+        }
+    }
+
+    #[cfg(feature = "push-notifications-fcm")]
+    pub fn get_launching_notification_action(&self) -> Option<NotificationActionPerformedPayload> {
+        let payload = self.0.app().try_state::<NotificationActionPerformedPayload>()?;
+        Some(payload.inner().to_owned())
     }
 }
 

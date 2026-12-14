@@ -10,26 +10,33 @@
 )]
 
 use serde::Serialize;
-#[cfg(mobile)]
-use tauri::plugin::PluginHandle;
 #[cfg(desktop)]
 use tauri::AppHandle;
+#[cfg(mobile)]
+use tauri::{plugin::PluginHandle, Emitter};
 use tauri::{
     plugin::{Builder, TauriPlugin},
-    Manager, Runtime,
+    Manager, RunEvent, Runtime,
 };
 
-pub use models::*;
 pub use tauri::plugin::PermissionState;
+pub use tauri_plugin_notification_models::*;
+
+// Re-exported so the `#[receive_push_notification]` macro-generated code can reference it
+// as `tauri_plugin_notification::ndk_context` without the user needing a direct dependency.
+#[cfg(target_os = "android")]
+pub use ndk_context;
 
 #[cfg(desktop)]
 mod desktop;
 #[cfg(mobile)]
 mod mobile;
+#[cfg(mobile)]
+pub use mobile::NotificationActionPerformedPayload;
+pub use tauri_plugin_notification_macros::{fetching_push_notification_data, receive_push_notification};
 
 mod commands;
 mod error;
-mod models;
 
 pub use error::{Error, Result};
 
@@ -37,6 +44,11 @@ pub use error::{Error, Result};
 pub use desktop::Notification;
 #[cfg(mobile)]
 pub use mobile::Notification;
+
+#[derive(Debug)]
+pub struct ReceivePushNotificationContext {
+    pub data_dir: std::path::PathBuf
+}
 
 /// The notification builder.
 #[derive(Debug)]
@@ -164,6 +176,26 @@ impl<R: Runtime> NotificationBuilder<R> {
         self
     }
 
+    /// Notification large-icon image data as a base64-encoded PNG/JPEG byte
+    /// string (may be wrapped in a `data:image/...;base64,` URL prefix).
+    /// Takes precedence over [`Self::large_icon`].
+    ///
+    /// On Android, used as the MessagingStyle sender avatar when
+    /// `conversation_style` is set, otherwise as the regular large icon.
+    /// On iOS 15+, used as the Communication Notification sender avatar
+    /// when `conversation_style` is set and a `route` / `body` are
+    /// present; ignored otherwise.
+    pub fn large_icon_bytes(mut self, large_icon_bytes: impl Into<String>) -> Self {
+        self.data.large_icon_bytes.replace(large_icon_bytes.into());
+        self
+    }
+
+    /// See [`NotificationData::large_icon_letter_tile`].
+    pub fn large_icon_letter_tile(mut self, letter_tile: LetterTile) -> Self {
+        self.data.large_icon_letter_tile = Some(letter_tile);
+        self
+    }
+
     /// Icon color on Android.
     pub fn icon_color(mut self, icon_color: impl Into<String>) -> Self {
         self.data.icon_color.replace(icon_color.into());
@@ -205,6 +237,24 @@ impl<R: Runtime> NotificationBuilder<R> {
         self.data.silent = true;
         self
     }
+
+    /// Plugin-managed route this notification is associated with.
+    /// See [`NotificationData::route`] for foreground-suppression and tap-navigation semantics.
+    pub fn route(mut self, route: impl Into<String>) -> Self {
+        self.data.route.replace(route.into());
+        self
+    }
+
+    /// Render as part of a conversation thread (Android `MessagingStyle` /
+    /// iOS Communication Notifications). See [`ConversationStyle`] for the
+    /// semantics of each field — typically `sender_id` is a stable per-author
+    /// identifier (so distinct senders in a group don't collapse into one
+    /// `Person`), and `conversation_title` is the group name for multi-party
+    /// threads (left `None` for direct chats).
+    pub fn conversation_style(mut self, style: ConversationStyle) -> Self {
+        self.data.conversation_style = Some(style);
+        self
+    }
 }
 
 /// Extensions to [`tauri::App`], [`tauri::AppHandle`], [`tauri::WebviewWindow`], [`tauri::Webview`] and [`tauri::Window`] to access the notification APIs.
@@ -219,12 +269,37 @@ impl<R: Runtime, T: Manager<R>> crate::NotificationExt<R> for T {
 }
 
 /// Initializes the plugin.
-pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("notification")
+#[cfg(all(mobile, feature = "push-notifications-fcm"))]
+pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
+    Builder::<R, Config>::new("notification")
         .invoke_handler(tauri::generate_handler![
             commands::notify,
             commands::request_permission,
-            commands::is_permission_granted
+            commands::is_permission_granted,
+            commands::get_launching_notification_action
+        ])
+        .js_init_script(include_str!("init-iife.js").replace(
+            "__TEMPLATE_windows__",
+            if cfg!(windows) { "true" } else { "false" },
+        ))
+        .setup(|app, api| {
+            #[cfg(mobile)]
+            let notification = mobile::init(app, api)?;
+            #[cfg(desktop)]
+            let notification = desktop::init(app, api)?;
+            app.manage(notification);
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(not(all(mobile, feature = "push-notifications-fcm")))]
+pub fn init<R: Runtime>() -> TauriPlugin<R, Config> {
+    Builder::<R, Config>::new("notification")
+        .invoke_handler(tauri::generate_handler![
+            commands::notify,
+            commands::request_permission,
+            commands::is_permission_granted,
         ])
         .js_init_script(include_str!("init-iife.js").replace(
             "__TEMPLATE_windows__",

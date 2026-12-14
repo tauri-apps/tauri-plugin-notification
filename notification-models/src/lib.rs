@@ -8,7 +8,61 @@ use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializ
 
 use url::Url;
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Tauri plugin config (deserialized from `plugins.notification` in
+/// `tauri.conf.json`). All fields are optional and ignored on desktop —
+/// they configure the mobile plugin's default notification channel
+/// (Android) and per-notification interruption/sound defaults (iOS).
+///
+/// Deserializes from a JSON object or from `null` / absent (treated as
+/// `Config::default()`) so apps don't have to add a stub
+/// `"notification": {}` entry to `tauri.conf.json`.
+#[derive(Debug, Default, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    /// Notification urgency. One of "min", "low", "default", "high", "max".
+    /// Cross-platform: Android `IMPORTANCE_*`, iOS `interruptionLevel`.
+    pub priority: Option<String>,
+    /// Default sound. "default" or a bundled resource name. Cross-platform.
+    pub sound: Option<String>,
+    /// Android-only. Small status-bar icon resource name.
+    pub icon: Option<String>,
+    /// Android-only. Notification accent color (hex).
+    pub icon_color: Option<String>,
+    /// Android-only. Vibration pattern: [off, on, off, on, ...] ms.
+    pub vibration_pattern: Option<Vec<u64>>,
+    /// Android-only. LED color (hex).
+    pub light_color: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Default, Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Inner {
+            priority: Option<String>,
+            sound: Option<String>,
+            icon: Option<String>,
+            icon_color: Option<String>,
+            vibration_pattern: Option<Vec<u64>>,
+            light_color: Option<String>,
+        }
+
+        let inner = Option::<Inner>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(Config {
+            priority: inner.priority,
+            sound: inner.sound,
+            icon: inner.icon,
+            icon_color: inner.icon_color,
+            vibration_pattern: inner.vibration_pattern,
+            light_color: inner.light_color,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
     id: String,
@@ -21,7 +75,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleInterval {
     pub year: Option<u8>,
@@ -33,7 +87,7 @@ pub struct ScheduleInterval {
     pub second: Option<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ScheduleEvery {
     Year,
     Month,
@@ -93,7 +147,7 @@ impl<'de> Deserialize<'de> for ScheduleEvery {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub enum Schedule {
     #[serde(rename_all = "camelCase")]
@@ -145,37 +199,124 @@ mod iso8601 {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationData {
     #[serde(default = "default_id")]
-    pub(crate) id: i32,
-    pub(crate) channel_id: Option<String>,
-    pub(crate) title: Option<String>,
-    pub(crate) body: Option<String>,
-    pub(crate) schedule: Option<Schedule>,
-    pub(crate) large_body: Option<String>,
-    pub(crate) summary: Option<String>,
-    pub(crate) action_type_id: Option<String>,
-    pub(crate) group: Option<String>,
+    pub id: i32,
+    pub channel_id: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub schedule: Option<Schedule>,
+    pub large_body: Option<String>,
+    pub summary: Option<String>,
+    pub action_type_id: Option<String>,
+    pub group: Option<String>,
     #[serde(default)]
-    pub(crate) group_summary: bool,
-    pub(crate) sound: Option<String>,
+    pub group_summary: bool,
+    pub sound: Option<String>,
     #[serde(default)]
-    pub(crate) inbox_lines: Vec<String>,
-    pub(crate) icon: Option<String>,
-    pub(crate) large_icon: Option<String>,
-    pub(crate) icon_color: Option<String>,
+    pub inbox_lines: Vec<String>,
+    pub icon: Option<String>,
+    pub large_icon: Option<String>,
+    /// Base64-encoded image bytes (PNG/JPEG; optional `data:image/...;base64,`
+    /// prefix accepted). When set, takes precedence over `large_icon` (which
+    /// is a resource name).
+    ///
+    /// On Android, used as the MessagingStyle sender avatar (`Person.icon`)
+    /// when `conversation_style` is set, and as the regular `setLargeIcon`
+    /// otherwise. On iOS 15+, used as the Communication Notification
+    /// sender avatar (`INPerson.image`) when `conversation_style` is set
+    /// and a `route` / `body` are present; ignored otherwise.
+    pub large_icon_bytes: Option<String>,
+    /// Drawn as the large icon when neither `large_icon_bytes` nor `large_icon`
+    /// is set: Android otherwise gives a `MessagingStyle` sender a blank avatar.
+    /// On iOS 15+, drawn as the Communication Notification sender avatar when
+    /// `large_icon_bytes` is unset, and never attached as a thumbnail.
     #[serde(default)]
-    pub(crate) attachments: Vec<Attachment>,
+    pub large_icon_letter_tile: Option<LetterTile>,
+    pub icon_color: Option<String>,
     #[serde(default)]
-    pub(crate) extra: HashMap<String, serde_json::Value>,
+    pub attachments: Vec<Attachment>,
     #[serde(default)]
-    pub(crate) ongoing: bool,
+    pub extra: HashMap<String, serde_json::Value>,
+    /// Plugin-managed: the route this notification is associated with.
+    /// When set, the iOS willPresent delegate suppresses the foreground banner
+    /// if the user is already on this path, and a tap hands it to the app in the
+    /// `actionPerformed` payload to navigate to. Optional; unset means "no route".
     #[serde(default)]
-    pub(crate) auto_cancel: bool,
+    pub route: Option<String>,
     #[serde(default)]
-    pub(crate) silent: bool,
+    pub ongoing: bool,
+    #[serde(default)]
+    pub auto_cancel: bool,
+    #[serde(default)]
+    pub silent: bool,
+    /// Render this notification as part of a conversation thread when set.
+    /// On Android this triggers `NotificationCompat.MessagingStyle` (with the
+    /// notification's `title` as the sender's display name and `body` as the
+    /// message text). On iOS it opts into Communication Notifications, which
+    /// requires the
+    /// `com.apple.developer.usernotifications.communication` entitlement and
+    /// iOS 15+. The consumer must also use a stable `id` per conversation so
+    /// successive messages accumulate into the same thread.
+    #[serde(default)]
+    pub conversation_style: Option<ConversationStyle>,
+}
+
+/// Per-conversation data needed to render the notification as part of a
+/// messaging thread (Android `MessagingStyle` / iOS Communication
+/// Notifications). When unset on the parent `NotificationData`, both
+/// platforms render the plain "title + body" form instead.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationStyle {
+    /// Stable identifier for the message sender (e.g. an agent/user id),
+    /// distinct from the sender's display name. Used as the Android
+    /// `Person` key and as the iOS `INPersonHandle.value`, so successive
+    /// messages from the same sender — even within the same group thread —
+    /// are attributed to one person identity. Falls back to the notification's
+    /// `route` when unset, which is correct for direct chats but collapses
+    /// different senders in groups. On iOS, a notification without one is not
+    /// donated to the system, so a sender the app cannot identify yet is not
+    /// learned as a contact.
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    /// When set, marks the notification as a group conversation: on Android
+    /// the `MessagingStyle` calls `setConversationTitle(...)` +
+    /// `setGroupConversation(true)`, so the collapsed view shows this title
+    /// (the group name) and the expanded view stacks each sender's message
+    /// with their own display name. On iOS 15+ this is passed as the
+    /// `INSendMessageIntent.speakableGroupName`, which surfaces the group name
+    /// in Communication Notifications. Leave `None` for direct chats.
+    #[serde(default)]
+    pub conversation_title: Option<String>,
+    /// How many people besides the current user are in the group. iOS only
+    /// shows `conversation_title` when it knows a message has recipients, so
+    /// it falls back to 1 when this is unset; the real count also feeds the
+    /// system's donation data (`INSendMessageIntentDonationMetadata`). Android
+    /// has no use for it. Ignored unless `conversation_title` is set.
+    #[serde(default)]
+    pub recipient_count: Option<u32>,
+    /// The conversation's own avatar, as base64-encoded image bytes (optional
+    /// `data:image/...;base64,` prefix), alongside the sender's in
+    /// `large_icon_bytes`. On Android, the notification's large icon. On iOS 15+,
+    /// takes the avatar slot from the sender's. Ignored unless
+    /// `conversation_title` is set.
+    #[serde(default)]
+    pub conversation_icon_bytes: Option<String>,
+}
+
+/// Text centred on a coloured square, like the initials avatars of contact
+/// lists, drawn with the system fonts so any script or emoji renders.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LetterTile {
+    pub text: String,
+    /// `#rrggbb`.
+    pub background_color: String,
+    /// `#rrggbb`.
+    pub text_color: String,
 }
 
 fn default_id() -> i32 {
@@ -199,12 +340,16 @@ impl Default for NotificationData {
             inbox_lines: Vec::new(),
             icon: None,
             large_icon: None,
+            large_icon_bytes: None,
+            large_icon_letter_tile: None,
             icon_color: None,
             attachments: Vec::new(),
             extra: Default::default(),
+            route: None,
             ongoing: false,
             auto_cancel: false,
             silent: false,
+            conversation_style: None,
         }
     }
 }
@@ -307,7 +452,7 @@ impl ActiveNotification {
     }
 }
 
-#[cfg(mobile)]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionType {
@@ -320,7 +465,7 @@ pub struct ActionType {
     hidden_previews_show_subtitle: bool,
 }
 
-#[cfg(mobile)]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Action {

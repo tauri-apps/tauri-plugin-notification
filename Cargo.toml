@@ -20,7 +20,9 @@ android = { level = "full", notes = "" }
 ios = { level = "full", notes = "" }
 
 [build-dependencies]
+regex = "1"
 tauri-plugin = { workspace = true, features = ["build"] }
+serde_json = "1"
 
 [dependencies]
 serde = { workspace = true }
@@ -32,6 +34,11 @@ rand = "0.9"
 time = { version = "0.3", features = ["serde", "parsing", "formatting"] }
 url = { version = "2", features = ["serde"] }
 serde_repr = "0.1"
+tauri-plugin-notification-macros = { path = "notification-macros" }
+tauri-plugin-notification-models = { path = "notification-models" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 tauri = { workspace = true, features = ["wry"] }
@@ -50,3 +57,4 @@ maplit = "1"
 
 [features]
 windows7-compat = ["win7-notifications", "windows-version"]
+push-notifications-fcm = []

@@ -7,6 +7,8 @@ import Tauri
 import UIKit
 import UserNotifications
 import WebKit
+import FirebaseMessaging
+import FirebaseCore
 
 enum ShowNotificationError: LocalizedError {
   case make(Error)
@@ -62,6 +64,38 @@ struct NotificationAttachment: Codable {
   let options: NotificationAttachmentOptions?
 }
 
+/// Per-conversation data needed to render the notification as a
+/// Communication Notification (iOS 15+). Mirrors the Rust
+/// `ConversationStyle`. When set, the plugin builds an
+/// `INSendMessageIntent` so the sender's avatar replaces the app icon,
+/// matching the NSE / background-push path.
+struct ConversationStyle: Decodable {
+  /// Stable identifier for the message sender — used as the
+  /// `INPersonHandle.value` so successive messages from the same sender
+  /// (even within a group thread) are attributed to one person. Falls
+  /// back to the notification's `route` when unset.
+  var senderId: String?
+  /// Group conversation name surfaced via
+  /// `INSendMessageIntent.speakableGroupName`. Unset for 1:1 chats.
+  var conversationTitle: String?
+  /// How many people besides the current user are in the group. Falls back
+  /// to 1, since iOS ignores `conversationTitle` without any recipients.
+  var recipientCount: Int?
+  /// Base64-encoded conversation avatar (optional `data:image/...;base64,`
+  /// prefix), which takes the avatar slot from the sender's.
+  var conversationIconBytes: String?
+}
+
+struct NotificationPluginConfig: Decodable {
+  /// Default notification sound. "default" → system default; otherwise a
+  /// bundled file name. Used when a notification does not specify its own.
+  var sound: String?
+  /// Notification urgency. One of "min", "low", "default", "high", "max".
+  /// Maps to UNNotificationContent.interruptionLevel: min/low → passive,
+  /// default → active, high/max → timeSensitive (iOS 15+).
+  var priority: String?
+}
+
 struct Notification: Decodable {
   let id: Int
   var title: String
@@ -74,6 +108,22 @@ struct Notification: Decodable {
   var actionTypeId: String?
   var summary: String?
   var silent: Bool?
+  /// Plugin-managed route. When set, `willPresent` suppresses the foreground
+  /// banner if the user is already viewing that path, and the tap handler
+  /// navigates the webview to it on iOS. Mirrors the field on Android.
+  var route: String?
+  /// Base64-encoded avatar bytes (PNG/JPEG; optional
+  /// `data:image/...;base64,` prefix accepted). Consumed by the iOS 15+
+  /// Communication Notification path as the sender's avatar; ignored on
+  /// iOS < 15 or when `conversationStyle` / `route` / `body` is missing.
+  var largeIconBytes: String?
+  /// Drawn as the sender's avatar when [largeIconBytes] is unset.
+  var largeIconLetterTile: LetterTile?
+  /// Opt into the Communication Notification path on iOS 15+. Requires
+  /// the `com.apple.developer.usernotifications.communication` entitlement
+  /// on the host app. Without this field the notification renders as a
+  /// plain title/body banner.
+  var conversationStyle: ConversationStyle?
 }
 
 struct RemoveActiveNotification: Decodable {
@@ -84,12 +134,12 @@ struct RemoveActiveArgs: Decodable {
   let notifications: [RemoveActiveNotification]
 }
 
-func showNotification(invoke: Invoke, notification: Notification)
+func showNotification(invoke: Invoke, notification: Notification, pluginConfig: NotificationPluginConfig?)
   throws -> UNNotificationRequest
 {
   var content: UNNotificationContent
   do {
-    content = try makeNotificationContent(notification)
+    content = try makeNotificationContent(notification, pluginConfig: pluginConfig)
   } catch {
     throw ShowNotificationError.make(error)
   }
@@ -153,9 +203,14 @@ struct BatchArgs: Decodable {
   let notifications: [Notification]
 }
 
-class NotificationPlugin: Plugin {
+class NotificationPlugin: Plugin, MessagingDelegate {
   let notificationHandler = NotificationHandler()
   let notificationManager = NotificationManager()
+  var fcmToken: String?
+  var registerInvoke: Invoke?
+  var pluginConfig: NotificationPluginConfig?
+
+  private static var apnsHookInstalled = false
 
   override init() {
     super.init()
@@ -163,10 +218,206 @@ class NotificationPlugin: Plugin {
     notificationHandler.plugin = self
   }
 
+  override public func load(webview: WKWebView) {
+    Messaging.messaging().delegate = self
+    notificationHandler.webView = webview
+    pluginConfig = try? parseConfig(NotificationPluginConfig.self)
+
+    // Install APNS hook on the live UIApplicationDelegate class as early as
+    // possible — before iOS ever delivers a push token. Firebase's own
+    // AppDelegate proxy doesn't reliably intercept the callback in Tauri's
+    // Rust-backed AppDelegate, so we insert our own forwarder and chain to
+    // any previous implementation via a captured IMP.
+    installApnsDelegateSwizzle()
+  }
+
+  // Called by Firebase whenever a fresh FCM token is available.
+  func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+    Logger.info("messaging delegate: FCM token=\(String(describing: fcmToken))")
+
+    self.fcmToken = fcmToken
+
+    guard let token = fcmToken else { return }
+
+    // Always emit the newFcmToken event so JS listeners (whether attached
+    // before or after registerForPushNotifications) can observe every token
+    // delivery, including the initial one.
+    var eventData = JSObject()
+    eventData["token"] = token
+    try? self.trigger("newFcmToken", data: eventData)
+
+    // Also resolve the pending registerForPushNotifications invoke, if any.
+    if let invoke = self.registerInvoke {
+      var data = JSObject()
+      data["token"] = token
+      invoke.resolve(data)
+      self.registerInvoke = nil
+    }
+  }
+
+  @objc public func registerForPushNotifications(_ invoke: Invoke) throws {
+    Logger.info("registerForPushNotifications invoked")
+    registerInvoke = invoke
+
+    DispatchQueue.main.async {
+      UNUserNotificationCenter.current().delegate = self.notificationManager
+      let authOptions: UNAuthorizationOptions = [.alert, .badge, .sound]
+      UNUserNotificationCenter.current().requestAuthorization(
+        options: authOptions,
+        completionHandler: { granted, error in
+          Logger.info("UN authorization granted=\(granted) error=\(String(describing: error))")
+          guard granted else {
+            if let invoke = self.registerInvoke {
+              invoke.reject(error?.localizedDescription ?? "Notification permission denied")
+              self.registerInvoke = nil
+            }
+            return
+          }
+          DispatchQueue.main.async {
+            // Enable FCM auto-init and re-arm APNS delivery for this session.
+            // Must run every call (not just first consent) so that after an
+            // app restart the system re-establishes APNS and Firebase refreshes
+            // its APNS<->FCM mapping; otherwise delivered pushes would be silently
+            // dropped even though the FCM token we return looks valid.
+            Messaging.messaging().isAutoInitEnabled = true
+            Logger.info("calling UIApplication.registerForRemoteNotifications()")
+            UIApplication.shared.registerForRemoteNotifications()
+
+            // Fast path 1: in-memory token delivered to our MessagingDelegate
+            // earlier in this session. Delegate only fires on fresh/changed
+            // tokens, so we can't rely on it to fire again.
+            if let existingToken = self.fcmToken {
+              Logger.info("resolving with in-memory FCM token")
+              if let invoke = self.registerInvoke {
+                var data = JSObject()
+                data["token"] = existingToken
+                invoke.resolve(data)
+                self.registerInvoke = nil
+              }
+              return
+            }
+
+            // Fast path 2: Firebase's own keychain-persisted token. On app
+            // restart after a prior consented session, this is already
+            // populated before any delegate fire or network round-trip.
+            if let persistedToken = Messaging.messaging().fcmToken {
+              Logger.info("resolving with Firebase-persisted FCM token")
+              self.fcmToken = persistedToken
+              if let invoke = self.registerInvoke {
+                var data = JSObject()
+                data["token"] = persistedToken
+                invoke.resolve(data)
+                self.registerInvoke = nil
+              }
+              return
+            }
+
+            // Slow path: no cached token yet. Ask Firebase for one; the
+            // MessagingDelegate is the fallback if this errors (e.g. APNS
+            // not set yet). Whichever returns a token first wins; the
+            // registerInvoke = nil reset makes them mutually idempotent.
+            Messaging.messaging().token { token, error in
+              Logger.info("Messaging.token cb token=\(String(describing: token)) error=\(String(describing: error))")
+              guard let token = token else { return }
+              self.fcmToken = token
+              if let invoke = self.registerInvoke {
+                var data = JSObject()
+                data["token"] = token
+                invoke.resolve(data)
+                self.registerInvoke = nil
+              }
+            }
+          }
+        }
+      )
+    }
+  }
+
+  // Install forwarders for the two APNS UIApplicationDelegate methods.
+  // Captures the previous IMP per selector and chains to it, so Firebase's
+  // ISA-swizzle (when enabled) or any other plugin's swizzle still runs.
+  private func installApnsDelegateSwizzle() {
+    guard !NotificationPlugin.apnsHookInstalled else { return }
+    guard let delegate = UIApplication.shared.delegate else {
+      Logger.error("No UIApplication.delegate at load, cannot install APNS swizzle")
+      return
+    }
+    NotificationPlugin.apnsHookInstalled = true
+
+    let delegateClass: AnyClass = type(of: delegate)
+    let className = String(cString: class_getName(delegateClass))
+    Logger.info("Installing APNS swizzle on \(className)")
+
+    // didRegisterForRemoteNotificationsWithDeviceToken
+    let registerSel = #selector(UIApplicationDelegate.application(_:didRegisterForRemoteNotificationsWithDeviceToken:))
+    typealias RegisterFn = @convention(c) (AnyObject, Selector, UIApplication, Data) -> Void
+    let previousRegisterIMP: IMP? = class_getInstanceMethod(delegateClass, registerSel).map { method_getImplementation($0) }
+    let registerBlock: @convention(block) (AnyObject, UIApplication, Data) -> Void = { selfObj, app, token in
+      Logger.info("APNS swizzle: received token length=\(token.count)")
+      // Set apnsToken so Firebase can exchange APNS → FCM once allowed.
+      // We intentionally do NOT flip isAutoInitEnabled here — that's reserved
+      // for registerForPushNotifications so that no FCM fetch (and no network
+      // call to Google) happens before the user consents.
+      Messaging.messaging().apnsToken = token
+      // Chain to any previously installed handler.
+      if let prev = previousRegisterIMP {
+        unsafeBitCast(prev, to: RegisterFn.self)(selfObj, registerSel, app, token)
+      }
+    }
+    let registerIMP = imp_implementationWithBlock(registerBlock)
+    if let method = class_getInstanceMethod(delegateClass, registerSel) {
+      method_setImplementation(method, registerIMP)
+    } else {
+      class_addMethod(delegateClass, registerSel, registerIMP, "v@:@@")
+    }
+
+    // didFailToRegisterForRemoteNotificationsWithError
+    let failSel = #selector(UIApplicationDelegate.application(_:didFailToRegisterForRemoteNotificationsWithError:))
+    typealias FailFn = @convention(c) (AnyObject, Selector, UIApplication, NSError) -> Void
+    let previousFailIMP: IMP? = class_getInstanceMethod(delegateClass, failSel).map { method_getImplementation($0) }
+    let failBlock: @convention(block) (AnyObject, UIApplication, NSError) -> Void = { [weak self] selfObj, app, error in
+      Logger.error("APNS swizzle: registration failed: \(error.localizedDescription)")
+      if let invoke = self?.registerInvoke {
+        invoke.reject(error.localizedDescription)
+        self?.registerInvoke = nil
+      }
+      if let prev = previousFailIMP {
+        unsafeBitCast(prev, to: FailFn.self)(selfObj, failSel, app, error)
+      }
+    }
+    let failIMP = imp_implementationWithBlock(failBlock)
+    if let method = class_getInstanceMethod(delegateClass, failSel) {
+      method_setImplementation(method, failIMP)
+    } else {
+      class_addMethod(delegateClass, failSel, failIMP, "v@:@@")
+    }
+  }
+
   @objc public func show(_ invoke: Invoke) throws {
     let notification = try invoke.parseArgs(Notification.self)
 
-    let request = try showNotification(invoke: invoke, notification: notification)
+    // Mirror Android `isViewingRoute`: if the app is foregrounded on the route
+    // this notification points at, don't post a banner — the user is already
+    // on that screen. willPresent provides the same suppression once the
+    // banner is in flight; this guard avoids ever enqueueing it.
+    if let route = notification.route, !route.isEmpty {
+      notificationHandler.isViewingRoute(route) { [weak self] isViewing in
+        if isViewing {
+          invoke.resolve(0)
+          return
+        }
+        do {
+          let request = try showNotification(invoke: invoke, notification: notification, pluginConfig: self?.pluginConfig)
+          self?.notificationHandler.saveNotification(request.identifier, notification)
+          invoke.resolve(Int(request.identifier) ?? -1)
+        } catch {
+          invoke.reject(error.localizedDescription)
+        }
+      }
+      return
+    }
+
+    let request = try showNotification(invoke: invoke, notification: notification, pluginConfig: pluginConfig)
     notificationHandler.saveNotification(request.identifier, notification)
     invoke.resolve(Int(request.identifier) ?? -1)
   }
@@ -176,7 +427,7 @@ class NotificationPlugin: Plugin {
     var ids = [Int]()
 
     for notification in args.notifications {
-      let request = try showNotification(invoke: invoke, notification: notification)
+      let request = try showNotification(invoke: invoke, notification: notification, pluginConfig: pluginConfig)
       notificationHandler.saveNotification(request.identifier, notification)
       ids.append(Int(request.identifier) ?? -1)
     }
@@ -281,5 +532,14 @@ class NotificationPlugin: Plugin {
 
 @_cdecl("init_plugin_notification")
 func initPlugin() -> Plugin {
+  // Configure Firebase at plugin load so its default app exists before any
+  // Firebase subsystem queries it (avoids [FirebaseCore][I-COR000003]).
+  // No network calls or identifiers are generated here: auto-init and data
+  // collection are disabled via Info.plist (FirebaseMessagingAutoInitEnabled,
+  // FirebaseDataCollectionDefaultEnabled) until the user consents in
+  // registerForPushNotifications.
+  if FirebaseApp.app() == nil {
+    FirebaseApp.configure()
+  }
   return NotificationPlugin()
 }

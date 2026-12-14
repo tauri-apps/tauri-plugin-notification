@@ -24,6 +24,12 @@ class Notification {
   var sound: String? = null
   var icon: String? = null
   var largeIcon: String? = null
+  /// Base64-encoded image bytes (PNG/JPEG). When set, takes precedence over
+  /// [largeIcon]. Used for the MessagingStyle Person avatar when
+  /// [conversationStyle] is non-null, otherwise for the regular large icon.
+  var largeIconBytes: String? = null
+  /// Drawn as the large icon when neither [largeIconBytes] nor [largeIcon] is set.
+  var largeIconLetterTile: LetterTile? = null
   var iconColor: String? = null
   var actionTypeId: String? = null
   var group: String? = null
@@ -31,13 +37,22 @@ class Notification {
   var isGroupSummary = false
   var isOngoing = false
   var isAutoCancel = false
+  /// Per-conversation data needed to render this notification as a
+  /// MessagingStyle thread. When non-null, [TauriNotificationManager] renders
+  /// via `NotificationCompat.MessagingStyle` and reads `senderId` for the
+  /// `Person.setKey()` used to attribute successive messages.
+  var conversationStyle: ConversationStyle? = null
   var extra: JSObject? = null
+  /// Plugin-managed: the route this notification is associated with.
+  /// Used by the plugin to navigate the webview when the notification is tapped.
+  var route: String? = null
   var attachments: List<NotificationAttachment>? = null
   var schedule: NotificationSchedule? = null
   var channelId: String? = null
   var sourceJson: String? = null
   var visibility: Int? = null
   var number: Int? = null
+  var silent = false
 
   fun getSound(context: Context, defaultSound: Int): String? {
     var soundPath: String? = null
@@ -73,11 +88,27 @@ class Notification {
   }
 
   fun getLargeIcon(context: Context): Bitmap? {
+    largeIconBytes?.let { b64 ->
+      decodeBase64Bitmap(b64)?.let { return it.circleCropped() }
+    }
     if (largeIcon != null) {
       val resId: Int = AssetUtils.getResourceID(context, largeIcon, "drawable")
-      return BitmapFactory.decodeResource(context.resources, resId)
+      return BitmapFactory.decodeResource(context.resources, resId)?.circleCropped()
     }
-    return null
+    return largeIconLetterTile?.toBitmap()?.circleCropped()
+  }
+
+  fun conversationIconBitmap(): Bitmap? =
+    conversationStyle?.conversationIconBytes?.let { decodeBase64Bitmap(it) }?.circleCropped()
+
+  private fun decodeBase64Bitmap(b64: String): Bitmap? {
+    val stripped = b64.substringAfter("base64,", b64)
+    return try {
+      val bytes = android.util.Base64.decode(stripped, android.util.Base64.DEFAULT)
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } catch (_: IllegalArgumentException) {
+      null
+    }
   }
 
   companion object {

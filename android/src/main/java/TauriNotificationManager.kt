@@ -5,7 +5,6 @@
 package app.tauri.notification
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,10 +18,15 @@ import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.os.Build.VERSION.SDK_INT
+import android.os.Bundle
 import android.os.UserManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import app.tauri.Logger
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.PluginManager
@@ -43,7 +47,6 @@ const val DEFAULT_PRESS_ACTION = "tap"
 
 class TauriNotificationManager(
   private val storage: NotificationStorage,
-  private val activity: Activity?,
   private val context: Context,
   private val config: PluginConfig?
 ) {
@@ -51,38 +54,29 @@ class TauriNotificationManager(
   private var defaultSmallIconID: Int = AssetUtils.RESOURCE_ID_ZERO_VALUE
 
   fun handleNotificationActionPerformed(
-    data: Intent,
+    tap: PendingTap,
     notificationStorage: NotificationStorage
-  ): JSObject? {
-    Logger.debug(Logger.tags("Notification"), "Notification received: " + data.dataString)
-    val notificationId =
-      data.getIntExtra(NOTIFICATION_INTENT_KEY, Int.MIN_VALUE)
-    if (notificationId == Int.MIN_VALUE) {
-      Logger.debug(Logger.tags("Notification"), "Activity started without notification attached")
-      return null
-    }
-    val isRemovable =
-      data.getBooleanExtra(NOTIFICATION_IS_REMOVABLE_KEY, true)
-    if (isRemovable) {
-      notificationStorage.deleteNotification(notificationId.toString())
+  ): JSObject {
+    if (tap.isRemovable) {
+      notificationStorage.deleteNotification(tap.notificationId.toString())
     }
     val dataJson = JSObject()
-    val results = RemoteInput.getResultsFromIntent(data)
-    val input = results?.getCharSequence(REMOTE_INPUT_KEY)
-    dataJson.put("inputValue", input?.toString())
-    val menuAction = data.getStringExtra(ACTION_INTENT_KEY)
-    dismissVisibleNotification(notificationId)
-    dataJson.put("actionId", menuAction)
+    dataJson.put("inputValue", tap.inputValue)
     var request: JSONObject? = null
     try {
-      val notificationJsonString =
-        data.getStringExtra(NOTIFICATION_OBJ_INTENT_KEY)
-      if (notificationJsonString != null) {
-        request = JSObject(notificationJsonString)
+      if (tap.sourceJson != null) {
+        request = JSObject(tap.sourceJson)
       }
     } catch (_: JSONException) {
     }
+    // Cancelling a bundle's summary would take every notification in it along.
+    if (request?.optBoolean("groupSummary") != true) {
+      dismissVisibleNotification(tap.notificationId)
+    }
+    dataJson.put("notificationId", tap.notificationId)
+    dataJson.put("actionId", tap.actionId)
     dataJson.put("notification", request)
+    sweepChildlessSummaries(context, setOf(tap.notificationId))
     return dataJson
   }
 
@@ -95,16 +89,32 @@ class TauriNotificationManager(
     if (SDK_INT >= Build.VERSION_CODES.O) {
       val name: CharSequence = "Default"
       val description = "Default"
-      val importance = NotificationManager.IMPORTANCE_DEFAULT
+      val importance = priorityToImportance(config?.priority)
       val channel = NotificationChannel(DEFAULT_NOTIFICATION_CHANNEL_ID, name, importance)
       channel.description = description
       val audioAttributes = AudioAttributes.Builder()
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-        .setUsage(AudioAttributes.USAGE_ALARM)
+        .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
         .build()
       val soundUri = getDefaultSoundUrl(context)
       if (soundUri != null) {
         channel.setSound(soundUri, audioAttributes)
+      }
+      val vibrationPattern = config?.vibrationPattern
+      if (vibrationPattern != null) {
+        channel.enableVibration(true)
+        if (vibrationPattern.isNotEmpty()) {
+          channel.vibrationPattern = vibrationPattern.toLongArray()
+        }
+      }
+      val lightColor = config?.lightColor
+      if (!lightColor.isNullOrEmpty()) {
+        try {
+          channel.lightColor = Color.parseColor(lightColor)
+          channel.enableLights(true)
+        } catch (_: IllegalArgumentException) {
+          Logger.warn(Logger.tags("TauriNotification"), "Invalid lightColor '$lightColor' — expected hex (#RRGGBB).")
+        }
       }
       // Register the channel with the system; you can't change the importance
       // or other notification behaviors after this
@@ -116,11 +126,165 @@ class TauriNotificationManager(
   }
 
   private fun trigger(notificationManager: NotificationManagerCompat, notification: Notification): Int {
-    dismissVisibleNotification(notification.id)
+    // For MessagingStyle, skip the dismiss: notify() updates in place and
+    // buildMessagingStyle needs the previous notification's history.
+    if (notification.conversationStyle == null) {
+      dismissVisibleNotification(notification.id)
+    }
     cancelTimerForNotification(notification.id)
+    // Post a minimal summary BEFORE the child so the group is registered when
+    // the first notification lands — otherwise some launchers tag it as
+    // standalone and the promotion sticks.
+    maybePostGroupSummary(notificationManager, notification)
     buildNotification(notificationManager, notification)
 
     return notification.id
+  }
+
+  /**
+   * Post a minimal group summary so notifications sharing a group key bundle
+   * into a single tray entry. The launcher renders each child itself; the
+   * summary just needs to exist.
+   */
+  @SuppressLint("MissingPermission")
+  private fun maybePostGroupSummary(
+    notificationManager: NotificationManagerCompat,
+    notification: Notification,
+  ) {
+    val group = notification.group ?: return
+    if (notification.isGroupSummary) return
+    if (notification.schedule != null) return
+
+    val channelId = notification.channelId ?: DEFAULT_NOTIFICATION_CHANNEL_ID
+    val builder = NotificationCompat.Builder(context, channelId)
+      .setSmallIcon(notification.getSmallIcon(context, getDefaultSmallIcon(context)))
+      .setGroup(group)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setOnlyAlertOnce(true)
+      .setVisibility(notification.visibility ?: NotificationCompat.VISIBILITY_PRIVATE)
+    val iconColor = notification.getIconColor(config?.iconColor ?: "")
+    if (iconColor.isNotEmpty()) {
+      try {
+        builder.color = Color.parseColor(iconColor)
+      } catch (_: IllegalArgumentException) {
+      }
+    }
+    // SystemUI only makes a notification row tappable when it has a content
+    // intent, so without one a collapsed bundle (lock screen, or several
+    // conversations in the shade) ignores taps.
+    builder.setContentIntent(summaryTapIntent(group))
+    notificationManager.notify(group.hashCode(), builder.build())
+  }
+
+  /// A bundle holds notifications for different routes, so a tap on it takes
+  /// the regular tap path to the app's root route.
+  private fun summaryTapIntent(group: String): PendingIntent {
+    val summary = Notification()
+    summary.id = group.hashCode()
+    summary.sourceJson = JSONObject()
+      .put("id", summary.id)
+      .put("group", group)
+      .put("groupSummary", true)
+      .put("route", "/")
+      .toString()
+    var flags = PendingIntent.FLAG_CANCEL_CURRENT
+    if (SDK_INT >= Build.VERSION_CODES.S) {
+      flags = flags or PendingIntent.FLAG_IMMUTABLE
+    }
+    return PendingIntent.getActivity(
+      context,
+      summary.id,
+      buildIntent(summary, DEFAULT_PRESS_ACTION),
+      flags
+    )
+  }
+
+  /**
+   * Build a MessagingStyle, restoring the conversation's history from the
+   * existing notification at this id (if any) and appending the new message.
+   * Requires the consumer to use a stable id per conversation.
+   */
+  private fun buildMessagingStyle(notification: Notification, sender: Person): NotificationCompat.MessagingStyle {
+    // AndroidX rejects an empty name; consumer can override by posting their
+    // own MessagingStyle. Self is invisible unless we add user-sent messages.
+    val selfPerson = Person.Builder().setName(" ").build()
+    val existing = getActiveNotificationById(notification.id)
+      ?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it) }
+    val style = existing ?: NotificationCompat.MessagingStyle(selfPerson)
+    style.addMessage(notification.body ?: "", System.currentTimeMillis(), sender)
+    // Group conversations: surface the group name as the collapsed-row title
+    // and tell the system to render this as a multi-party thread so each
+    // message keeps its own sender row in the expanded view.
+    notification.conversationStyle?.conversationTitle?.let { title ->
+      style.setConversationTitle(title)
+      style.isGroupConversation = true
+    }
+    return style
+  }
+
+  private fun senderPerson(notification: Notification): Person {
+    val senderBuilder = Person.Builder().setName(notification.title ?: " ")
+    notification.getLargeIcon(context)?.let { bitmap ->
+      senderBuilder.setIcon(IconCompat.createWithBitmap(bitmap))
+    }
+    // Use a stable sender key so successive messages from the same sender —
+    // even within the same group thread — attribute to one Person identity.
+    // Falls back to the route for direct chats (where there is only one peer).
+    val senderKey = notification.conversationStyle?.senderId ?: notification.route
+    if (senderKey != null) {
+      senderBuilder.setKey(senderKey)
+    }
+    return senderBuilder.build()
+  }
+
+  /**
+   * Publish the long-lived shortcut Android requires before it treats a
+   * MessagingStyle notification as a conversation: without one the shade
+   * draws the last sender in place of the conversation's avatar. Null when
+   * the launcher refused it, which leaves an ordinary MessagingStyle
+   * notification.
+   */
+  private fun pushConversationShortcut(notification: Notification, sender: Person): ShortcutInfoCompat? {
+    val groupTitle = notification.conversationStyle?.conversationTitle
+    val builder = ShortcutInfoCompat.Builder(context, "conversation-${notification.id}")
+      .setShortLabel(groupTitle ?: notification.title ?: " ")
+      .setLongLived(true)
+      .setIntent(conversationShortcutIntent(notification))
+    (notification.conversationIconBitmap() ?: notification.getLargeIcon(context))?.let { bitmap ->
+      builder.setIcon(IconCompat.createWithBitmap(bitmap))
+    }
+    if (groupTitle == null) {
+      builder.setPerson(sender)
+    }
+    val shortcut = builder.build()
+    return try {
+      ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+      shortcut
+    } catch (e: Exception) {
+      Logger.error(Logger.tags("Notification"), "Failed to publish the conversation shortcut", e)
+      null
+    }
+  }
+
+  /** Taps through like the notification, without persisting its icons in
+   *  the shortcut. */
+  private fun conversationShortcutIntent(notification: Notification): Intent {
+    val conversation = Notification()
+    conversation.id = notification.id
+    conversation.sourceJson = JSONObject()
+      .put("id", notification.id)
+      .put("route", notification.route)
+      .toString()
+    return buildIntent(conversation, DEFAULT_PRESS_ACTION).setAction(Intent.ACTION_VIEW)
+  }
+
+  private fun getActiveNotificationById(id: Int): android.app.Notification? {
+    val sys = context.getSystemService(NotificationManager::class.java) ?: return null
+    for (sbn in sys.activeNotifications) {
+      if (sbn.id == id) return sbn.notification
+    }
+    return null
   }
 
   fun schedule(notification: Notification): Int {
@@ -160,7 +324,11 @@ class TauriNotificationManager(
       .setOngoing(notification.isOngoing)
       .setPriority(NotificationCompat.PRIORITY_DEFAULT)
       .setGroupSummary(notification.isGroupSummary)
-    if (notification.largeBody != null) {
+    if (notification.conversationStyle != null) {
+      val sender = senderPerson(notification)
+      mBuilder.setStyle(buildMessagingStyle(notification, sender))
+      pushConversationShortcut(notification, sender)?.let { mBuilder.setShortcutInfo(it) }
+    } else if (notification.largeBody != null) {
       // support multiline text
       mBuilder.setStyle(
         NotificationCompat.BigTextStyle()
@@ -198,9 +366,8 @@ class TauriNotificationManager(
       }
     }
     mBuilder.setVisibility(notification.visibility ?: NotificationCompat.VISIBILITY_PRIVATE)
-    mBuilder.setOnlyAlertOnce(true)
     mBuilder.setSmallIcon(notification.getSmallIcon(context, getDefaultSmallIcon(context)))
-    mBuilder.setLargeIcon(notification.getLargeIcon(context))
+    mBuilder.setLargeIcon(notification.conversationIconBitmap() ?: notification.getLargeIcon(context))
     val iconColor = notification.getIconColor(config?.iconColor ?: "")
     if (iconColor.isNotEmpty()) {
       try {
@@ -208,6 +375,12 @@ class TauriNotificationManager(
       } catch (ex: IllegalArgumentException) {
         throw Exception("Invalid color provided. Must be a hex string (ex: #ff0000")
       }
+    }
+    // Carry the route on the delivered notification so it can be matched and
+    // dismissed when the user navigates to that route (see
+    // NotificationPlugin.clearNotificationsForRoute).
+    notification.route?.let {
+      mBuilder.addExtras(Bundle().apply { putString(NOTIFICATION_ROUTE_EXTRA, it) })
     }
     createActionIntents(notification, mBuilder)
     // notificationId is a unique int for each notification that you must define
@@ -287,22 +460,35 @@ class TauriNotificationManager(
     mBuilder.setDeleteIntent(deleteIntent)
   }
 
+  // Taps go through the NotificationTapActivity trampoline rather than
+  // straight to the app's main activity: an intent delivered to the main
+  // activity is lost when it arrives before the plugin is registered (cold
+  // start) and replayed when the task's creation intent goes stale — see
+  // NotificationTapActivity.
   private fun buildIntent(notification: Notification, action: String?): Intent {
-    val intent = if (activity != null) {
-      Intent(context, activity.javaClass)
-    } else {
-      val packageName = context.packageName
-      context.packageManager.getLaunchIntentForPackage(packageName)!!
-    }
-    intent.action = Intent.ACTION_MAIN
-    intent.addCategory(Intent.CATEGORY_LAUNCHER)
-    intent.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    val intent = Intent(context, NotificationTapActivity::class.java)
+    intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
     intent.putExtra(NOTIFICATION_INTENT_KEY, notification.id)
     intent.putExtra(ACTION_INTENT_KEY, action)
-    intent.putExtra(NOTIFICATION_OBJ_INTENT_KEY, notification.sourceJson)
+    intent.putExtra(NOTIFICATION_OBJ_INTENT_KEY, withoutIconBytes(notification.sourceJson))
     val schedule = notification.schedule
     intent.putExtra(NOTIFICATION_IS_REMOVABLE_KEY, schedule == null || schedule.isRemovable())
     return intent
+  }
+
+  // A tap intent's extras cross binder, and two inline avatars can push them
+  // past its transaction limit: the tap is then never delivered and the app
+  // is killed. Nothing reads the icons back from a tap.
+  private fun withoutIconBytes(sourceJson: String?): String? {
+    if (sourceJson == null) return null
+    return try {
+      val json = JSONObject(sourceJson)
+      json.remove("largeIconBytes")
+      json.optJSONObject("conversationStyle")?.remove("conversationIconBytes")
+      json.toString()
+    } catch (_: JSONException) {
+      sourceJson
+    }
   }
 
   /**
@@ -447,6 +633,43 @@ class TauriNotificationManager(
     defaultSmallIconID = resId
     return resId
   }
+
+  private fun priorityToImportance(priority: String?): Int = when (priority?.lowercase()) {
+    null -> NotificationManager.IMPORTANCE_DEFAULT
+    "min" -> NotificationManager.IMPORTANCE_MIN
+    "low" -> NotificationManager.IMPORTANCE_LOW
+    "default" -> NotificationManager.IMPORTANCE_DEFAULT
+    "high" -> NotificationManager.IMPORTANCE_HIGH
+    "max" -> NotificationManager.IMPORTANCE_MAX
+    else -> {
+      Logger.warn(Logger.tags("TauriNotification"), "Unknown notification priority '$priority' — falling back to 'default'.")
+      NotificationManager.IMPORTANCE_DEFAULT
+    }
+  }
+}
+
+/**
+ * Cancel every group summary posted by `maybePostGroupSummary` that no longer
+ * has children, so a bundle whose last child is gone doesn't linger in the tray
+ * as a contentless entry. `dismissedIds` are notifications whose cancellation
+ * has already been requested: the system applies cancellations asynchronously,
+ * so they can still be listed as active here.
+ */
+fun sweepChildlessSummaries(context: Context, dismissedIds: Set<Int> = emptySet()) {
+  if (SDK_INT < Build.VERSION_CODES.M) return
+  val sys = context.getSystemService(NotificationManager::class.java) ?: return
+  val active = sys.activeNotifications.filter { it.id !in dismissedIds }
+  val notificationManager = NotificationManagerCompat.from(context)
+  // Identify summaries by the id `maybePostGroupSummary` derives from the group
+  // rather than by FLAG_GROUP_SUMMARY: the system strips that flag once it
+  // re-bundles a childless summary into its own auto-group.
+  for (summary in active.filter { it.id == it.notification.group?.hashCode() }) {
+    val group = summary.notification.group
+    val hasChildren = active.any { it.id != summary.id && it.notification.group == group }
+    if (!hasChildren) {
+      notificationManager.cancel(summary.id)
+    }
+  }
 }
 
 class NotificationDismissReceiver : BroadcastReceiver() {
@@ -463,6 +686,7 @@ class NotificationDismissReceiver : BroadcastReceiver() {
       val notificationStorage = NotificationStorage(context, ObjectMapper())
       notificationStorage.deleteNotification(intExtra.toString())
     }
+    sweepChildlessSummaries(context, setOf(intExtra))
   }
 }
 
@@ -575,7 +799,7 @@ class LocalNotificationRestoreReceiver : BroadcastReceiver() {
     } catch (ex: Exception) {
       ex.printStackTrace()
     }
-    val notificationManager = TauriNotificationManager(storage, null, context, config)
+    val notificationManager = TauriNotificationManager(storage, context, config)
     notificationManager.schedule(notifications)
   }
 }
