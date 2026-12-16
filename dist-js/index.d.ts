@@ -674,6 +674,10 @@ declare function registerActionTypes(types: ActionType[]): Promise<void>;
 /**
  * Retrieves the list of pending notifications.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { pending } from '@tauri-apps/plugin-notification';
@@ -687,6 +691,10 @@ declare function registerActionTypes(types: ActionType[]): Promise<void>;
 declare function pending(): Promise<PendingNotification[]>;
 /**
  * Cancels the pending notifications with the given list of identifiers.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
  *
  * @example
  * ```typescript
@@ -704,6 +712,10 @@ declare function cancel(notifications: number[]): Promise<void>;
 /**
  * Cancels all pending notifications.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { cancelAll } from '@tauri-apps/plugin-notification';
@@ -717,6 +729,10 @@ declare function cancel(notifications: number[]): Promise<void>;
 declare function cancelAll(): Promise<void>;
 /**
  * Retrieves the list of active notifications.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
  *
  * @example
  * ```typescript
@@ -768,6 +784,10 @@ declare function removeAllActive(): Promise<void>;
 /**
  * Creates a notification channel.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { createChannel, Importance, Visibility } from '@tauri-apps/plugin-notification';
@@ -791,6 +811,10 @@ declare function createChannel(channel: Channel): Promise<void>;
 /**
  * Removes the channel with the given identifier.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { removeChannel } from '@tauri-apps/plugin-notification';
@@ -806,6 +830,10 @@ declare function createChannel(channel: Channel): Promise<void>;
 declare function removeChannel(id: string): Promise<void>;
 /**
  * Retrieves the list of notification channels.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
  *
  * @example
  * ```typescript

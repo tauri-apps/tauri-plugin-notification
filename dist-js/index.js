@@ -281,6 +281,10 @@ async function registerActionTypes(types) {
 /**
  * Retrieves the list of pending notifications.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { pending } from '@tauri-apps/plugin-notification';
@@ -296,6 +300,10 @@ async function pending() {
 }
 /**
  * Cancels the pending notifications with the given list of identifiers.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
  *
  * @example
  * ```typescript
@@ -315,6 +323,10 @@ async function cancel(notifications) {
 /**
  * Cancels all pending notifications.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { cancelAll } from '@tauri-apps/plugin-notification';
@@ -330,6 +342,10 @@ async function cancelAll() {
 }
 /**
  * Retrieves the list of active notifications.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS:** Unsupported.
  *
  * @example
  * ```typescript
@@ -384,6 +400,10 @@ async function removeAllActive() {
 /**
  * Creates a notification channel.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { createChannel, Importance, Visibility } from '@tauri-apps/plugin-notification';
@@ -409,6 +429,10 @@ async function createChannel(channel) {
 /**
  * Removes the channel with the given identifier.
  *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
+ *
  * @example
  * ```typescript
  * import { removeChannel } from '@tauri-apps/plugin-notification';
@@ -426,6 +450,10 @@ async function removeChannel(id) {
 }
 /**
  * Retrieves the list of notification channels.
+ *
+ * #### Platform-specific
+ *
+ * - **Windows / Linux / macOS / iOS:** Unsupported.
  *
  * @example
  * ```typescript
